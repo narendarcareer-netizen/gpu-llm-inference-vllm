@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-gateway
+  labels:
+    app: llm-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-gateway
+  template:
+    metadata:
+      labels:
+        app: llm-gateway
+    spec:
+      # Land only on GPU nodes (label your GPU node group, e.g. the EKS
+      # GPU node group from aws-ai-infrastructure-terraform).
+      nodeSelector:
+        accelerator: nvidia-gpu
+      # GPU nodes often carry a taint so CPU workloads stay off them.
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          # Replace with your registry + tag, e.g. ghcr.io/<user>/gpu-llm-inference-vllm:latest
+          image: gpu-llm-inference-vllm:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: llm-gateway-config
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: "1"
+          # vLLM model load takes minutes on a cold node: liveness must
+          # not kill the pod while weights download + CUDA graphs build.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            failureThreshold: 60
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            periodSeconds: 10
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /models/hf-cache
+      volumes:
+        # Cache model weights on node-local storage so pod restarts on
+        # the same node don't re-download them. For multi-node fleets
+        # use a shared PVC (EFS) or bake weights into the image.
+        - name: hf-cache
+          hostPath:
+            path: /var/lib/llm/hf-cache
+            type: DirectoryOrCreate

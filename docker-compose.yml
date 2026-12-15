@@ -1,0 +1,48 @@
+# Local development stack.
+#
+# Default: CPU mock engine (works anywhere, no GPU needed).
+#   docker compose up --build
+#
+# GPU host: build the CUDA image and reserve the GPU —
+#   docker compose --profile gpu up --build
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.cpu
+    ports:
+      - "8000:8000"
+    environment:
+      ENGINE: mock
+      SERVED_MODEL_NAME: llama-3.1-8b-instruct
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  gateway-gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      ENGINE: vllm
+      MODEL_NAME: meta-llama/Llama-3.1-8B-Instruct
+      GPU_MEMORY_UTILIZATION: "0.90"
+      MAX_MODEL_LEN: "8192"
+      ENABLE_PREFIX_CACHING: "true"
+    volumes:
+      - hf-cache:/models/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf-cache:

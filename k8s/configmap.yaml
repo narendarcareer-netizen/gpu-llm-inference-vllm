@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-gateway-config
+  labels:
+    app: llm-gateway
+data:
+  # Engine selection: "vllm" on GPU nodes (fails fast without CUDA —
+  # never silently serve mock output in production).
+  ENGINE: "vllm"
+  MODEL_NAME: "meta-llama/Llama-3.1-8B-Instruct"
+  SERVED_MODEL_NAME: "llama-3.1-8b-instruct"
+  GPU_MEMORY_UTILIZATION: "0.90"
+  MAX_MODEL_LEN: "8192"
+  TENSOR_PARALLEL_SIZE: "1"
+  MAX_NUM_SEQS: "256"
+  ENABLE_PREFIX_CACHING: "true"
+  MAX_CONCURRENT_REQUESTS: "64"
+  REQUEST_TIMEOUT_SECONDS: "120"

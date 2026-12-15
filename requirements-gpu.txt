@@ -1,0 +1,3 @@
+# GPU host only (CUDA 12.x). Install AFTER requirements.txt.
+# vLLM pins its own torch build; let pip resolve it.
+vllm>=0.6.0

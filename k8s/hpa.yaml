@@ -1,0 +1,32 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: llm-gateway
+  labels:
+    app: llm-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: llm-gateway
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    # In-flight requests is the right signal for LLM serving: GPU
+    # utilisation stays near 100% under continuous batching even when
+    # the queue is empty, so CPU/GPU% make poor scaling triggers.
+    # Requires prometheus-adapter exposing llm_requests_in_flight.
+    - type: Pods
+      pods:
+        metric:
+          name: llm_requests_in_flight
+        target:
+          type: AverageValue
+          averageValue: "32"
+  behavior:
+    scaleUp:
+      # GPU pods are slow to start (image pull + model load): scale
+      # early, and don't flap back down quickly.
+      stabilizationWindowSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 600

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # CI runners have no GPU: the suite runs against the deterministic
+    # mock engine (ENGINE=mock), which exercises the full HTTP,
+    # streaming, and metrics surface. GPU behaviour is verified on
+    # GPU hosts with scripts/benchmark.py.
+    runs-on: ubuntu-latest
+    env:
+      ENGINE: mock
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run tests
+        run: pytest -q
+      - name: Validate Kubernetes YAML
+        run: |
+          python -c "
+          import glob, yaml
+          for path in sorted(glob.glob('k8s/*.yaml')):
+              docs = list(yaml.safe_load_all(open(path)))
+              assert docs and docs[0].get('kind'), path
+              print(f'{path}: OK')
+          "
+        # pyyaml ships with the runner image; install if missing
+      - name: Build CPU image
+        run: docker build -f Dockerfile.cpu -t gpu-llm-inference-vllm:cpu .
