@@ -16,9 +16,8 @@ curl -sf -X POST "$BASE/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Say hello in five words"}],"max_tokens":16}'; echo
 echo "== /v1/chat/completions (stream) =="
-# sed, not head: head exits after N lines and curl dies with SIGPIPE
-# (exit 23), which pipefail turns into a flaky smoke failure. sed
-# drains the stream to EOF, so the pipeline exit status is curl's.
+# sed, not head: head exits early, curl dies with SIGPIPE, and
+# pipefail turns that into a flaky failure. sed drains to EOF.
 curl -sf -N -X POST "$BASE/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Count to three"}],"max_tokens":8,"stream":true}' | sed -n '1,5p'

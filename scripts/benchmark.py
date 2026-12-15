@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""Benchmark the gateway: TTFT, latency, and token throughput.
+"""Benchmark the gateway: TTFT, latency, tokens/sec.
 
-Usage:
-    python scripts/benchmark.py --url http://localhost:8000 \
-        --requests 20 --concurrency 4 --max-tokens 128
+    python scripts/benchmark.py --requests 20 --concurrency 4
 
-Reports per-request time-to-first-token (streaming), end-to-end
-latency, and aggregate tokens/sec. Works against both the mock
-engine (numbers reflect the mock's simulated token delay — useful for
-verifying the harness) and a real vLLM deployment (numbers reflect
-the GPU). The script prints which engine answered, from /engine/info,
-so results are never misattributed.
+Prints which engine answered first (from /engine/info) so mock
+numbers are never mistaken for GPU numbers.
 """
 from __future__ import annotations
 
@@ -55,8 +49,7 @@ async def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=128)
     args = parser.parse_args()
 
-    # trust_env=False: benchmarks target the gateway directly; ambient
-    # http_proxy/no_proxy settings must not reroute (or break) the calls.
+    # trust_env=False: ambient proxy settings must not reroute these.
     async with httpx.AsyncClient(timeout=300, trust_env=False) as client:
         info = (await client.get(f"{args.url}/engine/info")).json()
         print(f"engine={info.get('engine')} model={info.get('model')} device={info.get('device')}")

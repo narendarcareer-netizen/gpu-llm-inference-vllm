@@ -1,24 +1,14 @@
-"""Inference engines behind one interface.
+"""The two inference engines behind one interface.
 
-Two implementations share the same contract so the gateway code never
-changes between a laptop and a GPU node:
+VLLMEngine wraps vLLM's AsyncLLMEngine and only imports vllm inside
+load(), so this module works on CPU-only machines. MockEngine is a
+deterministic CPU stand-in — same token-stream shape, stop reasons
+and usage counts, no actual language modelling — so the gateway and
+its tests run anywhere.
 
-* ``VLLMEngine`` — wraps vLLM's ``AsyncLLMEngine`` (PagedAttention,
-  continuous batching, prefix caching). Imported lazily: the ``vllm``
-  package and a CUDA GPU are only required on GPU hosts.
-* ``MockEngine`` — a deterministic CPU engine that produces token
-  streams with realistic shape (prompt tokens, completion tokens,
-  stop reasons, per-token latency). It exists so the gateway, the
-  streaming protocol, the metrics, and the tests can be developed and
-  verified anywhere — including CI runners with no GPU. It is NOT a
-  language model and never pretends to be one: every response it
-  produces is labelled with ``engine="mock"`` in the gateway metrics.
-
-Engine selection (``ENGINE=auto``, the default): try vLLM first
-(importable package + visible CUDA device), fall back to the mock.
-``ENGINE=vllm`` fails fast if vLLM/GPU are unavailable — that is what
-you want in production, where silently serving mock output would be
-far worse than crashing.
+ENGINE=auto picks vLLM when CUDA + the vllm package are present and
+falls back to the mock. ENGINE=vllm refuses to start without them:
+crashing beats silently serving mock output in production.
 """
 from __future__ import annotations
 
@@ -34,9 +24,8 @@ from app.config import Settings
 
 logger = logging.getLogger("engine")
 
-# Small built-in vocabulary for the mock engine. Deterministic
-# pseudo-generation: the same prompt always yields the same completion,
-# which keeps tests stable and demos reproducible.
+# Mock vocabulary. Generation is seeded by the prompt hash, so the
+# same prompt always yields the same completion.
 _MOCK_VOCAB = (
     "the model serves tokens with continuous batching and paged attention "
     "so throughput stays high while latency remains predictable under load "
@@ -105,8 +94,7 @@ class MockEngine(BaseEngine):
 
     async def load(self) -> None:
         started = time.perf_counter()
-        # Simulate a tiny amount of startup work so /ready semantics
-        # (503 until loaded) are exercised the same way as with vLLM.
+        # Tiny delay so /ready's 503-until-loaded path gets exercised.
         await asyncio.sleep(0.01)
         self._load_seconds = time.perf_counter() - started
         self.ready = True
@@ -131,13 +119,9 @@ class MockEngine(BaseEngine):
         tokens = self._completion_tokens(req)
         finish = "length" if len(tokens) >= req.max_tokens else "stop"
         if not tokens:
-            # A stop sequence matching at position 0 truncates the
-            # completion to nothing. Streaming clients still need a
-            # terminal chunk carrying finish_reason — yielding zero
-            # chunks leaves them with a bare [DONE] and no way to
-            # tell "empty completion" from a dropped stream. (The
-            # vLLM path already yields its final chunk on finish
-            # even when the delta is empty.)
+            # Stop matched at position 0: still send a terminal chunk
+            # with finish_reason, or clients can't tell an empty
+            # completion from a dropped stream.
             yield TokenChunk(text="", token_index=0, finish_reason="stop")
             return
         for idx, tok in enumerate(tokens):
@@ -183,11 +167,8 @@ class MockEngine(BaseEngine):
 
 
 class VLLMEngine(BaseEngine):
-    """vLLM AsyncLLMEngine wrapper (GPU hosts only).
-
-    Kept import-lazy: ``vllm`` is imported inside ``load()`` so this
-    module imports cleanly on CPU-only machines and in CI.
-    """
+    """vLLM AsyncLLMEngine wrapper. GPU hosts only; vllm is imported
+    inside load() so this module stays importable without it."""
 
     name = "vllm"
 

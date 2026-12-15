@@ -1,147 +1,242 @@
-# GPU LLM Inference with vLLM — OpenAI-Compatible Gateway
+# gpu-llm-inference-vllm
 
-An OpenAI-compatible inference gateway that serves a large language
-model with **vLLM** on GPU — continuous batching, PagedAttention, and
-prefix caching — behind the operational surface a platform team needs:
-health/readiness probes, Prometheus metrics (TTFT, latency, token
-throughput, in-flight requests), and Kubernetes manifests with GPU
-resource requests.
+A small FastAPI gateway that puts an OpenAI-compatible API in front of
+vLLM. Point an OpenAI client at it, ask for chat completions, get tokens
+back — either as one JSON response or streamed over SSE. Behind that
+there's the stuff you need once something is actually running in
+production: health and readiness probes, Prometheus metrics, a
+concurrency cap, per-request timeouts, and Kubernetes manifests that ask
+for a GPU.
 
-Project 3 of a 5-project AI Infrastructure portfolio. Project 1
-containerized a CPU model, Project 2 provisioned the AWS/EKS platform
-with Terraform (including the GPU node group this service schedules
-onto), and this project serves the LLM on that GPU capacity.
+I built this as project 3 in a five-project AI infrastructure portfolio
+I'm working through. Project 1 containerized a CPU model, project 2 set
+up the AWS/EKS platform with Terraform (including the GPU node group),
+and this one is the serving layer that would run on those nodes.
 
+One thing to say up front, because it shapes everything else in this
+repo: I developed and tested this without a real GPU. The vLLM path is
+written against vLLM's documented `AsyncLLMEngine` API, but it has not
+been run or benchmarked on actual hardware. What the tests exercise —
+and what you'll get if you clone this and run it on a laptop — is a
+deterministic CPU mock engine that speaks the same API. The mock exists
+so the gateway behaviour (streaming, metrics, timeouts, validation) can
+be built and tested anywhere. It is not a language model and doesn't
+pretend to be one. Every metric carries an `engine` label, and
+`/engine/info` tells you which engine answered, so there's no way to
+mistake mock numbers for GPU numbers. The first run on a real GPU host
+is still the real verification of that path.
+
+## Why vLLM
+
+Mostly three things. Continuous batching: instead of waiting for a whole
+batch to finish before admitting new requests, vLLM slots new sequences
+in as old ones complete, which keeps the GPU busy under mixed-length
+workloads. PagedAttention: the KV cache is managed in blocks like
+virtual memory pages, so memory isn't wasted on pre-allocated space for
+sequences that may never grow that long. And prefix caching, which
+reuses KV blocks when requests share a prompt prefix — useful when
+every request starts with the same system prompt.
+
+The gateway wraps vLLM rather than exposing it directly because I
+wanted control over the HTTP surface: request IDs, a semaphore cap on
+in-flight generations, timeouts that behave sensibly mid-stream, and
+metrics labelled the way I want them. vLLM ships its own OpenAI server,
+and for a lot of setups that's the right choice. This repo is me
+learning what sits around the engine.
+
+## Running it without a GPU
+
+This is the path the tests use, and it's the quickest way to poke at
+the API:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+ENGINE=mock uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
-  client (OpenAI SDK / curl)
-        │  POST /v1/chat/completions  (streaming SSE or JSON)
-        ▼
-  ┌───────────────────────────────┐
-  │  FastAPI gateway (:8000)      │  validation, concurrency cap,
-  │  /health /ready /metrics      │  request ids, timeouts
-  └──────────────┬────────────────┘
-                 │  AsyncLLMEngine.generate()
-  ┌──────────────▼────────────────┐
-  │  vLLM on NVIDIA GPU           │  PagedAttention KV cache,
-  │  Llama-3.1-8B-Instruct        │  continuous batching,
-  │                               │  prefix caching
-  └───────────────────────────────┘
+
+Then, in another terminal:
+
+```bash
+./scripts/smoke_test.sh
+python scripts/benchmark.py --requests 20 --concurrency 4
 ```
 
-## Two engines, one interface
+Or with Docker, using the CPU image:
 
-| Engine | When | Behaviour |
-|---|---|---|
-| `vllm` | GPU host with `requirements-gpu.txt` installed | Real inference via vLLM's `AsyncLLMEngine` |
-| `mock` | Anywhere else (laptop, CI, this repo's tests) | Deterministic CPU stand-in with the same API shape — same endpoints, streaming, usage accounting, and metrics |
+```bash
+docker build -f Dockerfile.cpu -t gpu-llm-inference-vllm:cpu .
+docker run --rm -p 8000:8000 gpu-llm-inference-vllm:cpu
+# or: docker compose up --build
+```
 
-`ENGINE=auto` (default) picks vLLM when CUDA + the `vllm` package are
-present and falls back to the mock otherwise. `ENGINE=vllm` **fails
-fast** when no GPU is available — production must never silently
-serve mock output. Every metric carries the engine identity
-(`llm_engine_ready{engine="mock"|"vllm"}`), and `/engine/info` reports
-which engine is serving, so mock numbers are never mistaken for GPU
-benchmarks.
+The mock generates words from a fixed 29-word vocabulary, seeded by a
+hash of the prompt, so the same prompt always produces the same
+completion. Output reads like word salad ("batching high on..."), which
+is fine — determinism is what I want from it, not coherence. It sleeps
+10 ms per token by default (`MOCK_TOKEN_DELAY_SECONDS`) so streaming and
+time-to-first-token behave visibly instead of finishing instantly.
 
-## API
+## Running it on a GPU
 
-| Endpoint | Purpose |
+You need an NVIDIA GPU, CUDA 12.x, and `requirements-gpu.txt` installed
+on top of the base requirements. Docker is the path I'd take:
+
+```bash
+docker build -t gpu-llm-inference-vllm:latest .
+docker run --gpus all -p 8000:8000 \
+  -e ENGINE=vllm -e MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct \
+  -v hf-cache:/models/hf-cache \
+  gpu-llm-inference-vllm:latest
+```
+
+`docker compose --profile gpu up --build` does the same thing. Bare
+metal works too:
+
+```bash
+pip install -r requirements.txt -r requirements-gpu.txt
+ENGINE=vllm uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+First start downloads the model weights — several GB for the default
+Llama-3.1-8B-Instruct — into the Hugging Face cache. Mount a volume
+there (`HF_HOME` is set to `/models/hf-cache` in the image) or every
+restart pays that download again. Llama checkpoints are gated on
+Hugging Face, so accept the license and set `HF_TOKEN` if the download
+comes back 401/403.
+
+Engine selection is worth understanding before you deploy anything.
+`ENGINE=auto` (the default) uses vLLM when the package imports and CUDA
+is visible, and falls back to the mock otherwise — convenient on a
+laptop, dangerous in production. `ENGINE=vllm` fails fast at startup if
+vLLM or CUDA isn't available. Use that anywhere real. Silently serving
+mock output because a driver didn't load is the kind of failure you
+find out about from a user.
+
+## The API
+
+| Endpoint | What it does |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI-compatible chat; `stream: true` for SSE token streaming |
-| `POST /v1/completions` | OpenAI-compatible text completion |
-| `GET /v1/models` | Served model list |
-| `GET /v1/models/{model_id}` | Retrieve one served model (404 for anything else) |
-| `GET /health` | Liveness — process is up |
-| `GET /ready` | Readiness — engine loaded (on GPU: weights loaded, CUDA graphs built) |
-| `GET /version` | Service + engine + model identity and uptime (rollout checks) |
-| `GET /engine/info` | Engine, model, device, uptime, concurrency cap |
-| `GET /metrics` | Prometheus: requests, TTFT, latency, tokens, in-flight gauge, semaphore queue wait, request errors |
+| `POST /v1/chat/completions` | Chat completion; `"stream": true` for SSE |
+| `POST /v1/completions` | Plain text completion |
+| `GET /v1/models` | List served models (there's one) |
+| `GET /v1/models/{model_id}` | Retrieve a model; 404 for anything not served |
+| `GET /health` | Liveness. Process is up, nothing more |
+| `GET /ready` | Readiness. 503 until the engine has loaded |
+| `GET /version` | Service version, engine, model, uptime |
+| `GET /engine/info` | Engine details: device, load time, concurrency cap |
+| `GET /metrics` | Prometheus metrics |
 
 ```bash
 curl -s -X POST localhost:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Explain PagedAttention briefly"}],"max_tokens":128}'
 
-# streaming (Server-Sent Events)
+# streaming
 curl -s -N -X POST localhost:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Count to ten"}],"max_tokens":64,"stream":true}'
 ```
 
-Any OpenAI SDK works against it by pointing `base_url` at the gateway.
+Any OpenAI SDK works if you point its `base_url` at the gateway. Ask
+for a model that isn't served and you get a 404 naming the one that is.
+Sampling parameters are bounded (`temperature` 0–2, `top_p` in (0, 1],
+`max_tokens` up to 4096) and out-of-range values come back as 422s
+rather than being silently clamped.
+
+One behaviour difference between the two paths, because it surprised me
+while writing it: a non-streaming request that exceeds
+`REQUEST_TIMEOUT_SECONDS` gets a 504. A streaming request can't — the
+headers are already sent — so it gets an SSE error event
+(`generation timed out`) before the final `[DONE]`. Same timeout, two
+surfaces.
 
 ## Configuration
 
-All via environment variables (see `app/config.py`, `k8s/configmap.yaml`):
+Everything is environment variables; `app/config.py` is the source of
+truth and validates at startup, so a bad value stops the process with
+the offending variable named instead of failing later inside vLLM.
 
-| Variable | Default | Meaning |
+| Variable | Default | Notes |
 |---|---|---|
-| `ENGINE` | `auto` | `auto` \| `vllm` \| `mock` |
+| `ENGINE` | `auto` | `auto`, `vllm`, or `mock` |
 | `MODEL_NAME` | `meta-llama/Llama-3.1-8B-Instruct` | Hugging Face model id |
-| `SERVED_MODEL_NAME` | `llama-3.1-8b-instruct` | Name clients use |
-| `GPU_MEMORY_UTILIZATION` | `0.90` | Fraction of GPU memory vLLM may use (weights + KV cache) |
-| `MAX_MODEL_LEN` | `8192` | Max context length (prompt + generation) |
-| `TENSOR_PARALLEL_SIZE` | `1` | GPUs per replica (tensor parallelism) |
-| `MAX_NUM_SEQS` | `256` | Max concurrent sequences in a batch |
+| `SERVED_MODEL_NAME` | `llama-3.1-8b-instruct` | The name clients ask for |
+| `GPU_MEMORY_UTILIZATION` | `0.90` | Fraction of GPU memory vLLM may use, weights + KV cache |
+| `MAX_MODEL_LEN` | `8192` | Max context: prompt plus generation |
+| `TENSOR_PARALLEL_SIZE` | `1` | GPUs per replica |
+| `MAX_NUM_SEQS` | `256` | Max sequences in a running batch |
 | `ENABLE_PREFIX_CACHING` | `true` | Reuse KV cache for shared prompt prefixes |
-| `DTYPE` | `auto` | `auto` \| `float16` \| `bfloat16` \| `float32` \| `half` (case-insensitive) |
-| `QUANTIZATION` | — | `awq` \| `gptq` \| `fp8` (case-insensitive; must match the checkpoint) |
-| `MAX_CONCURRENT_REQUESTS` | `64` | Gateway-level concurrency cap (semaphore) |
-| `REQUEST_TIMEOUT_SECONDS` | `120` | Per-request generation timeout (JSON: 504; streaming: SSE error event before `[DONE]`) |
+| `DTYPE` | `auto` | `auto`, `float16`, `bfloat16`, `float32`, `half` |
+| `QUANTIZATION` | unset | `awq`, `gptq`, `fp8`, `squeezellm`; must match the checkpoint |
+| `MAX_CONCURRENT_REQUESTS` | `64` | Gateway semaphore cap on in-flight generations |
+| `REQUEST_TIMEOUT_SECONDS` | `120` | Per-request generation timeout |
+| `MOCK_TOKEN_DELAY_SECONDS` | `0.01` | Mock engine only |
 
-## Run it locally (CPU mock — no GPU needed)
+`DTYPE` and `QUANTIZATION` are case-insensitive — `BFLOAT16` and
+`FP8` are spellings an operator writes, not config errors. Numeric
+variables that don't parse fall back to their defaults rather than
+crashing, which I went back and forth on; validation still catches
+values that parse but are out of range.
+
+## Metrics
+
+The ones I actually watch:
+
+- `llm_time_to_first_token_seconds` — TTFT, the latency a user feels
+  before anything appears on screen.
+- `llm_queue_wait_seconds` — time spent waiting for a generation slot
+  on the gateway semaphore. This is the number that tells you whether
+  slow responses mean "the model is slow" or "requests are queueing."
+  Those need opposite fixes.
+- `llm_requests_in_flight` — current generations. Also the autoscaling
+  signal (more on that below).
+- `llm_tokens_generated_total` / `llm_tokens_prompt_total` — throughput
+  accounting. Streaming feeds these from the accumulated text, not a
+  chunk count, because a vLLM delta isn't guaranteed to be one token.
+- `llm_request_errors_total` — by kind: timeouts, not-ready, unknown
+  model. A client pointed at the wrong gateway shows up here instead
+  of vanishing.
+- `llm_requests_total` and `llm_http_request_duration_seconds` —
+  labelled by route template (`/v1/models/{model_id}`), not raw path.
+  Labelling by raw path would mint a new time series for every model
+  id anyone probes. Unmatched paths collapse into one `unmatched`
+  series.
+
+## Kubernetes
+
+Manifests are in `k8s/`: Deployment, Service, ConfigMap, HPA. You need
+the NVIDIA device plugin installed and GPU nodes labelled
+`accelerator=nvidia-gpu`.
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-ENGINE=mock uvicorn app.main:app --host 0.0.0.0 --port 8000
-./scripts/smoke_test.sh
-python scripts/benchmark.py --requests 20 --concurrency 4
-```
-
-## Run it on a GPU host
-
-```bash
-# Docker (recommended)
 docker build -t gpu-llm-inference-vllm:latest .
-docker run --gpus all -p 8000:8000 \
-  -e ENGINE=vllm -e MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct \
-  -v hf-cache:/models/hf-cache \
-  gpu-llm-inference-vllm:latest
-
-# …or docker compose
-docker compose --profile gpu up --build
-
-# …or bare metal
-pip install -r requirements.txt -r requirements-gpu.txt
-ENGINE=vllm uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-First start downloads the model weights (several GB) into the HF
-cache; mount a volume there so restarts are fast. Llama checkpoints
-are gated on Hugging Face — accept the license and set `HF_TOKEN` if
-the download is rejected.
-
-## Deploy to Kubernetes (GPU nodes)
-
-Prerequisites: NVIDIA device plugin installed, GPU nodes labelled
-`accelerator=nvidia-gpu` (the EKS GPU node group from Project 2).
-
-```bash
-docker build -t gpu-llm-inference-vllm:latest .
-# push to your registry and update the image in k8s/deployment.yaml
+# push to your registry, update the image in k8s/deployment.yaml
 kubectl apply -f k8s/
-kubectl get pods -l app=llm-gateway -w   # model load takes minutes
+kubectl get pods -l app=llm-gateway -w
 kubectl port-forward svc/llm-gateway 8000:80
 ./scripts/smoke_test.sh
 ```
 
-The Deployment requests `nvidia.com/gpu: 1`, uses a startup probe so
-slow model loads aren't killed by liveness checks, and caches weights
-on node-local storage. The HPA scales on `llm_requests_in_flight`
-(via prometheus-adapter) rather than GPU utilisation — under
-continuous batching the GPU reads ~100% even with an empty queue, so
-queue depth is the honest scaling signal.
+A few choices in there worth explaining. The Deployment requests
+`nvidia.com/gpu: 1` and tolerates the GPU taint. There's a startup
+probe with a generous failure threshold because model load on a cold
+node takes minutes — weights download plus CUDA graph capture — and a
+normal liveness probe would kill the pod mid-load. Weights are cached
+on node-local storage (`hostPath`) so a pod restarting on the same node
+doesn't re-download; for a multi-node fleet you'd want a shared PVC or
+the weights baked into the image instead.
+
+The HPA scales on `llm_requests_in_flight` (average 32 per pod, 1–4
+replicas) via prometheus-adapter, not on GPU utilisation. Under
+continuous batching the GPU sits near 100% even with an empty queue, so
+utilisation tells you almost nothing about whether you need another
+replica. Queue depth does. Scale-down has a 10-minute stabilization
+window because GPU pods are slow to start and flapping is expensive.
+
+I haven't run `kubectl apply` against a real cluster for this — the
+manifests are YAML-validated and follow the patterns from project 2,
+but treat the first apply as a test, not a formality.
 
 ## Benchmarks
 
@@ -150,14 +245,16 @@ python scripts/benchmark.py --url http://localhost:8000 \
     --requests 50 --concurrency 8 --max-tokens 256
 ```
 
-Reports TTFT (p50/p95), end-to-end latency, and aggregate tokens/sec,
-and prints the serving engine first so results are attributable.
+It prints which engine answered first (from `/engine/info`), then TTFT
+and latency percentiles plus aggregate tokens/sec. That first line
+matters more than the rest.
 
-**Mock-engine numbers (this repo's dev environment, CPU):** 8 requests
-at concurrency 4, 32 tokens each — TTFT p50 15 ms, latency p50 341 ms,
-~370 tokens/s aggregate. These reflect the mock's simulated 10 ms/token
-delay; they verify the harness, not GPU performance. Run the same
-command against a GPU deployment for real vLLM numbers.
+On the mock engine, from my dev machine: 8 requests at concurrency 4,
+32 tokens each — TTFT p50 16 ms, latency p50 344 ms, about 370
+tokens/sec aggregate. Those numbers mostly measure the mock's
+simulated 10 ms/token delay. They verify the harness works. They say
+nothing about GPU performance, and I won't pretend otherwise. Run the
+same command against a GPU deployment for numbers that mean something.
 
 ## Tests
 
@@ -166,54 +263,96 @@ pytest -q
 # 44 passed
 ```
 
-The suite runs against the mock engine and covers chat + text
-completions, SSE streaming shape (including the terminal chunk for
-empty, stop-truncated completions and the streaming request
-timeout), determinism, validation (bad roles,
-oversized `max_tokens`, unknown models, sampling-param bounds), stop
-sequences, metrics (including streaming token counters, route-template
-request labels with unmatched-path collapse, the HTTP duration
-histogram, the semaphore queue-wait histogram, and unknown-model 404s
-counted as request errors), model retrieve, request-id propagation, the `/version`
-endpoint, and `Settings.from_env` parsing/validation — including
-case-insensitive `DTYPE`/`QUANTIZATION` and empty-model rejection
-(`tests/test_config.py`).
+Everything runs against the mock engine. Coverage includes chat and
+text completions, SSE streaming shape, determinism (same prompt in,
+same text out), stop sequences, validation bounds, request-ID
+propagation, and config parsing. A few tests exist because of specific
+bugs I hit or could see coming:
 
-## Troubleshooting
+- A stop sequence matching the first generated word truncates a
+  completion to zero tokens. The streaming path must still send one
+  terminal chunk with `finish_reason: "stop"` — a bare `[DONE]` leaves
+  clients unable to tell an empty completion from a dropped stream.
+  There's a test for exactly that.
+- Streaming had no timeout originally; the JSON path 504'd but a hung
+  stream held its connection and semaphore slot forever. Now both
+  paths share a deadline, and a test drives the streaming timeout with
+  a 50 ms budget.
+- The smoke script used `head` to trim streaming output, which under
+  `pipefail` turned curl's SIGPIPE into flaky failures. It uses `sed`
+  now, which drains the stream. That one cost me some confused
+  minutes.
 
-| Symptom | Likely cause |
-|---|---|
-| Pod `Pending` forever | No GPU capacity / node label mismatch — check `kubectl describe pod` events and the `accelerator` label |
-| `ENGINE=vllm but vLLM/CUDA not available` | Running the CPU image or no GPU visible — use the CUDA `Dockerfile` and `--gpus all` / device plugin |
-| CUDA out of memory at startup | Lower `GPU_MEMORY_UTILIZATION` (e.g. 0.85) or `MAX_MODEL_LEN`; check nothing else holds the GPU (`nvidia-smi`) |
-| `/ready` 503 for minutes | Normal on cold start — weights download + CUDA graph capture; watch logs, the startup probe allows ~10 min |
-| HF download 401/403 | Gated model — accept the license on Hugging Face and pass `HF_TOKEN` |
-| High TTFT under load | Queueing: raise `MAX_NUM_SEQS`, scale replicas, or shorten prompts; check `llm_requests_in_flight` and `llm_queue_wait_seconds` to tell queueing apart from slow generation |
-| Stream ends with a `generation timed out` error event | Generation exceeded `REQUEST_TIMEOUT_SECONDS` mid-stream — raise the timeout, shorten `max_tokens`, or check `llm_queue_wait_seconds` for slot starvation |
+## Where to look in the code
 
-## Verified on this build
+`app/engine.py` is the interesting file. `BaseEngine` is the contract;
+`MockEngine` and `VLLMEngine` implement it. The vLLM import happens
+inside `load()`, not at module top, so the package imports cleanly on
+CPU-only machines and in CI. `build_engine()` holds the
+auto/vllm/mock selection logic, including the fail-fast behaviour.
 
-- `pytest`: 44/44 pass against the mock engine (chat, completions,
-  streaming — including empty-completion terminal chunk and the
-  streaming timeout — validation, metrics, request ids, `/version`,
-  config parsing/validation).
-- Live smoke test: server booted, `/health` + `/ready` OK,
-  non-streaming and SSE-streaming chat completions returned
-  OpenAI-shaped payloads, `/metrics` exposed all `llm_*` series;
-  the empty-completion stream returned its terminal chunk live, and
-  the smoke script passed 3/3 consecutive runs after a SIGPIPE
-  (`head` + `pipefail`) flake in it was fixed.
-- Benchmark harness run end-to-end (mock numbers above).
-- K8s manifests + compose + CI workflow: YAML-validated.
-- **Not run here:** `docker build`, `kubectl apply`, and real vLLM
-  inference — this environment has no Docker, no cluster, and no GPU.
-  The GPU path (`Dockerfile`, `requirements-gpu.txt`, `VLLMEngine`)
-  follows vLLM's documented `AsyncLLMEngine` API but has not been
-  executed against a real GPU yet; use the commands above on a GPU
-  host and treat the first run as the verification.
+`app/main.py` has the HTTP layer: schemas, the request-context
+middleware (request IDs, route-template metric labels), and the two
+generation paths. `_stream_generation()` is where TTFT, token
+accounting, and the streaming deadline live; both streaming endpoints
+share it so chat and text completions can't drift apart.
 
-## What's next (Project 4)
+`app/metrics.py` is just the Prometheus definitions, kept separate so
+the metric set is readable at a glance. `app/config.py` is the
+`Settings` dataclass with env parsing and validation.
 
-`ai-infrastructure-monitoring` — Prometheus/Grafana dashboards and
-alerts over exactly the signals this service emits (TTFT, token
-throughput, in-flight requests, GPU utilisation).
+## Known limits
+
+- No GPU verification yet, as said up top. The vLLM wrapper follows
+  the documented API, but "follows the documented API" and "runs" are
+  different claims. Docker build and `kubectl apply` are likewise
+  unrun in my dev environment, which has neither Docker nor a cluster.
+- Chat messages are flattened into a plain `role: content` prompt
+  rather than run through the model's chat template. Fine for the mock
+  and for testing the gateway; on a real deployment you'd want the
+  model's template applied, and output quality would suffer without
+  it.
+- Token counting is whitespace-based. Good enough for the mock's usage
+  accounting, wrong in detail for a real tokenizer. On the vLLM path,
+  usage numbers are estimates, not tokenizer counts.
+- One model per replica, no auth, no rate limiting beyond the
+  concurrency semaphore. It's a serving-layer exercise, not a
+  multi-tenant platform.
+- The HPA needs prometheus-adapter set up to expose
+  `llm_requests_in_flight` as a custom metric. The manifest assumes
+  it; the adapter config isn't in this repo.
+
+## If something breaks
+
+Pod stuck `Pending`: usually no GPU capacity or the
+`accelerator=nvidia-gpu` label doesn't match your nodes. Check
+`kubectl describe pod` events first.
+
+`ENGINE=vllm but vLLM/CUDA not available` at startup: you're running
+the CPU image, or the GPU isn't visible to the container. Use the CUDA
+`Dockerfile` with `--gpus all`, or the device plugin on Kubernetes.
+
+CUDA out of memory during startup: drop `GPU_MEMORY_UTILIZATION` to
+0.85 or so, or shorten `MAX_MODEL_LEN`, and check `nvidia-smi` for
+something else already holding the GPU.
+
+`/ready` returning 503 for minutes on a cold start: that's normal.
+Weights are downloading and CUDA graphs are being captured. Watch the
+logs; the startup probe allows roughly ten minutes.
+
+High TTFT under load: check `llm_queue_wait_seconds` before blaming
+the model. If queue wait is the problem, raise `MAX_NUM_SEQS`, add
+replicas, or shorten prompts. If queue wait is flat and TTFT is still
+bad, then it really is generation.
+
+Streams ending with a `generation timed out` error event: generation
+ran past `REQUEST_TIMEOUT_SECONDS` mid-stream. Raise the timeout,
+lower `max_tokens`, or check whether requests are starving for a
+semaphore slot.
+
+## Next
+
+Project 4 (`ai-infrastructure-monitoring`) builds Prometheus/Grafana
+dashboards and alerts over the signals this service emits — TTFT,
+token throughput, in-flight requests, GPU utilisation. The metrics
+were chosen with that in mind, so the two should line up.

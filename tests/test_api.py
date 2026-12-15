@@ -41,8 +41,7 @@ def test_version_reports_service_engine_and_model(client):
     assert body["model"]
     assert body["engine_ready"] is True
     assert body["uptime_seconds"] >= 0
-    # The root endpoint list must advertise /version (clients discover
-    # rollout checks from it).
+    # Root must advertise /version; clients discover it from there.
     assert "/version" in client.get("/").json()["endpoints"]
 
 
@@ -215,8 +214,8 @@ def _counter_value(client, series: str) -> float:
 
 
 def test_streaming_records_token_counters(client):
-    # Streaming must feed the same token counters as the JSON path,
-    # otherwise throughput dashboards silently undercount streamed traffic.
+    # Streaming must feed the token counters too, or throughput
+    # dashboards undercount streamed traffic.
     before_gen = _counter_value(client, "llm_tokens_generated_total")
     before_prompt = _counter_value(client, "llm_tokens_prompt_total")
     r = client.post(
@@ -252,7 +251,6 @@ def test_sampling_params_bounds(client):
     assert client.post(
         "/v1/chat/completions", json={**base, "top_p": 1.5}
     ).status_code == 422
-    # Boundary values are valid.
     assert client.post(
         "/v1/chat/completions", json={**base, "temperature": 0, "top_p": 1.0, "max_tokens": 4}
     ).status_code == 200
@@ -285,8 +283,8 @@ def _series_labels(client, series: str) -> set[str]:
 
 
 def test_request_counter_uses_route_template_not_raw_path(client):
-    # /v1/models/{model_id} must not mint one series per model id:
-    # two different ids collapse into the /v1/models/{model_id} template.
+    # Two different ids must collapse into the route template,
+    # not mint one series each.
     client.get("/v1/models/alpha-model")
     client.get("/v1/models/beta-model")
     labels = _series_labels(client, "llm_requests_total")
@@ -317,10 +315,7 @@ def test_http_duration_histogram_is_observed(client):
 
 
 def test_queue_wait_histogram_is_observed(client):
-    # Every generation waits on the semaphore, so even an uncontended
-    # request observes a (near-zero) queue wait — and under saturation
-    # the same series is what separates "slow model" from "waiting
-    # for a slot".
+    # Even an uncontended request observes a near-zero queue wait.
     r = client.post(
         "/v1/chat/completions",
         json={"messages": [{"role": "user", "content": "queue wait"}], "max_tokens": 4},
@@ -334,10 +329,8 @@ def test_queue_wait_histogram_is_observed(client):
 
 
 def test_streaming_empty_completion_yields_terminal_chunk(client):
-    # A stop sequence equal to the first generated word truncates
-    # the completion to zero tokens. The stream must still deliver
-    # one terminal chunk with finish_reason="stop" (not a bare
-    # [DONE]), matching the JSON path's empty-text response.
+    # Stop == first generated word truncates to zero tokens. The
+    # stream must still send one terminal chunk, not a bare [DONE].
     probe = client.post(
         "/v1/completions", json={"prompt": "empty stream probe", "max_tokens": 8}
     )
@@ -360,10 +353,10 @@ def test_streaming_empty_completion_yields_terminal_chunk(client):
     assert len(chunks) == 1
     assert chunks[0]["choices"][0]["text"] == ""
     assert chunks[0]["choices"][0]["finish_reason"] == "stop"
-    # Zero tokens generated: the throughput counter must not move.
+    # Zero tokens generated, so the counter must not move.
     assert _counter_value(client, "llm_tokens_generated_total") == before_gen
 
-    # JSON parity: same request without streaming returns empty text.
+    # Same request without streaming: empty text, same finish reason.
     r2 = client.post(
         "/v1/completions",
         json={"prompt": "empty stream probe", "max_tokens": 8, "stop": [first_word]},
@@ -374,10 +367,9 @@ def test_streaming_empty_completion_yields_terminal_chunk(client):
 
 
 def test_streaming_enforces_request_timeout(client, monkeypatch):
-    # The JSON path 504s on timeout; streaming must not run unbounded.
-    # Headers are already sent mid-stream, so the timeout surfaces as
-    # an SSE error event before [DONE], and the timeout error metric
-    # increments exactly like the non-streaming path.
+    # Streaming must not run unbounded: the timeout surfaces as an
+    # SSE error event (headers are already sent) and counts in the
+    # same error metric as the JSON path's 504.
     import dataclasses
 
     from app import main
@@ -413,8 +405,8 @@ def test_streaming_enforces_request_timeout(client, monkeypatch):
 
 
 def test_unknown_model_counts_as_request_error(client):
-    # Model 404s must show up in llm_request_errors_total, or a client
-    # pointed at the wrong gateway is invisible in error dashboards.
+    # A client pointed at the wrong gateway must be visible in
+    # llm_request_errors_total, not just in access logs.
     def errors() -> float:
         for line in client.get("/metrics").text.splitlines():
             if line.startswith(

@@ -1,11 +1,8 @@
-"""Prometheus metrics for the inference gateway.
+"""Prometheus metrics for the gateway's HTTP surface.
 
-The metric set mirrors what you watch on a real vLLM deployment:
-request volume/errors, time-to-first-token (TTFT — the latency users
-feel), end-to-end latency, token throughput, and in-flight requests
-(the queue signal that drives autoscaling). vLLM itself also exposes
-engine-level metrics on its own /metrics; these gateway metrics cover
-the HTTP surface in front of it.
+TTFT, end-to-end latency, token counts, in-flight requests and
+semaphore queue wait. vLLM exposes its own engine metrics too; these
+cover the gateway in front of it.
 """
 from __future__ import annotations
 

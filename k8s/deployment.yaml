@@ -47,8 +47,8 @@ spec:
               cpu: "4"
               memory: "16Gi"
               nvidia.com/gpu: "1"
-          # vLLM model load takes minutes on a cold node: liveness must
-          # not kill the pod while weights download + CUDA graphs build.
+          # Model load takes minutes on a cold node; don't let
+          # liveness kill the pod mid-download.
           startupProbe:
             httpGet:
               path: /health
@@ -69,9 +69,8 @@ spec:
             - name: hf-cache
               mountPath: /models/hf-cache
       volumes:
-        # Cache model weights on node-local storage so pod restarts on
-        # the same node don't re-download them. For multi-node fleets
-        # use a shared PVC (EFS) or bake weights into the image.
+        # Node-local weight cache: restarts on this node skip the
+        # download. Multi-node fleets want a shared PVC instead.
         - name: hf-cache
           hostPath:
             path: /var/lib/llm/hf-cache

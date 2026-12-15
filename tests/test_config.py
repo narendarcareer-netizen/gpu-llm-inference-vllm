@@ -1,9 +1,7 @@
-"""Settings parsing + validation tests.
+"""Settings parsing and validation tests.
 
-Config is the gateway's contract with its deployment environment:
-a typo'd env var must fail fast at startup (validate) or fall back
-loudly to a sane default (from_env junk handling), never silently
-serve with a broken timeout or port.
+Bad env values should fail at startup or fall back to a default —
+never quietly serve with a broken timeout or port.
 """
 import pytest
 
@@ -72,8 +70,7 @@ def test_validate_rejects_bad_dtype():
 
 
 def test_from_env_normalizes_dtype_and_quantization_case(monkeypatch):
-    # Operators write DTYPE=BFLOAT16 / QUANTIZATION=FP8; vLLM expects
-    # lowercase. Case alone must not fail startup validation.
+    # Case alone (BFLOAT16, FP8) must not fail validation.
     monkeypatch.setenv("DTYPE", "BFLOAT16")
     monkeypatch.setenv("QUANTIZATION", "FP8")
     s = Settings.from_env()

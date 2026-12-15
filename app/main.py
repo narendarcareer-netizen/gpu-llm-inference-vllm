@@ -1,16 +1,10 @@
-"""OpenAI-compatible LLM inference gateway in front of vLLM.
+"""OpenAI-compatible gateway in front of vLLM.
 
-Exposes the subset of the OpenAI API that real clients use —
-``POST /v1/chat/completions`` (streaming + non-streaming),
-``POST /v1/completions``, ``GET /v1/models`` — plus the operational
-surface a platform team needs: ``/health``, ``/ready``, ``/metrics``,
-``/engine/info``.
-
-On a GPU host the engine is vLLM (continuous batching, PagedAttention,
-prefix caching). Anywhere else it is the deterministic mock engine, so
-the full HTTP/streaming/metrics behaviour can be developed and tested
-without a GPU. The ``engine`` label on every metric says which one is
-serving — mock output is never passed off as model output.
+Serves chat/text completions (streaming and not), model listing, and
+the usual ops endpoints (/health, /ready, /metrics). On a GPU host the
+engine is vLLM; anywhere else it's the mock from app.engine, so the
+HTTP behaviour can be tested without a GPU. Metrics carry an engine
+label so mock output is never mistaken for the real thing.
 """
 from __future__ import annotations
 
@@ -72,10 +66,9 @@ async def request_context(request: Request, call_next):
     response = await call_next(request)
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
     response.headers["X-Request-ID"] = request_id
-    # Label by route template, not raw path: a 404 scan (or a client
-    # probing /v1/models/<anything>) would otherwise mint a new
-    # Prometheus series per path and blow up cardinality. Unmatched
-    # requests collapse into one "unmatched" series.
+    # Label by route template, not raw path — otherwise every probed
+    # /v1/models/<anything> mints a new Prometheus series. Unmatched
+    # paths collapse into one "unmatched" series.
     route = request.scope.get("route")
     endpoint = route.path if route is not None else "unmatched"
     metrics.REQUEST_COUNT.labels(
@@ -96,9 +89,6 @@ async def request_context(request: Request, call_next):
     return response
 
 
-# --------------------------------------------------------------------------
-# Request/response schemas (OpenAI-compatible subset)
-# --------------------------------------------------------------------------
 class ChatMessage(BaseModel):
     role: str = Field(..., pattern="^(system|user|assistant)$")
     content: str = Field(..., min_length=1, max_length=32000)
@@ -133,12 +123,10 @@ def _normalize_stop(stop: list[str] | str | None) -> list[str]:
 
 
 def _chat_prompt(messages: list[ChatMessage]) -> str:
-    """Flatten chat messages into a single prompt for the engine.
+    """Flatten chat messages into one prompt.
 
-    A real deployment applies the model's chat template (vLLM does
-    this server-side when you use its OpenAI server). The gateway
-    keeps a simple, explicit format so the mock engine and tests stay
-    deterministic.
+    Deliberately not the model's chat template — a plain, fixed format
+    keeps the mock engine and tests deterministic.
     """
     parts = [f"{m.role}: {m.content}" for m in messages]
     parts.append("assistant:")
@@ -153,10 +141,8 @@ def _require_ready() -> None:
 
 def _check_model(requested: str) -> None:
     if requested and requested not in {settings.served_model_name, settings.model_name}:
-        # A 404 for a model we do not serve is a client error, but it
-        # is also the cheapest signal that a client is pointed at the
-        # wrong gateway — count it instead of letting it vanish from
-        # the error metrics (timeouts and not-ready already count).
+        # Count it: a stream of unknown-model 404s usually means a
+        # client is pointed at the wrong gateway.
         metrics.REQUEST_ERRORS.labels(endpoint="generate", kind="unknown_model").inc()
         raise HTTPException(
             status_code=404,
@@ -164,9 +150,6 @@ def _check_model(requested: str) -> None:
         )
 
 
-# --------------------------------------------------------------------------
-# Operational endpoints
-# --------------------------------------------------------------------------
 @app.get("/")
 def root():
     return {
@@ -203,11 +186,8 @@ def ready():
 
 @app.get("/version")
 def version():
-    """Build/version identity for rollout checks: which gateway build,
-    which engine, and which model this pod is actually serving, plus
-    uptime. /engine/info carries the deep engine config; this is the
-    cheap 'what is running here' probe (same shape as the other
-    portfolio services)."""
+    """Cheap 'what is running here' probe for rollout checks.
+    /engine/info has the deeper engine config."""
     return {
         "service": "gpu-llm-inference-vllm",
         "service_version": SERVICE_VERSION,
@@ -231,9 +211,6 @@ def prometheus_metrics():
     return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-# --------------------------------------------------------------------------
-# OpenAI-compatible endpoints
-# --------------------------------------------------------------------------
 def _model_object() -> dict:
     return {
         "id": settings.served_model_name,
@@ -250,9 +227,8 @@ def list_models():
 
 @app.get("/v1/models/{model_id}")
 def retrieve_model(model_id: str):
-    """OpenAI ``models.retrieve()`` — SDKs call this to verify a model
-    exists before sending traffic, so it must 404 (not 200 with the
-    wrong model) for anything this gateway does not serve."""
+    """OpenAI models.retrieve(). SDKs call this before sending
+    traffic, so anything not served must 404, not return 200."""
     if model_id not in {settings.served_model_name, settings.model_name}:
         raise HTTPException(
             status_code=404,
@@ -263,13 +239,10 @@ def retrieve_model(model_id: str):
 
 @asynccontextmanager
 async def _acquire_slot():
-    """Time the wait for a generation slot and observe it.
+    """Acquire a generation slot, timing the wait.
 
-    ``max_concurrent_requests`` bounds in-flight generations; when the
-    gateway is saturated, requests queue on the semaphore with no
-    visibility. The wait is the queue signal an autoscaler wants, and
-    it separates "slow model" from "waiting for a slot" in latency
-    dashboards.
+    The wait is the queue signal: it separates "slow model" from
+    "waiting for a slot" when latency looks bad.
     """
     started = time.perf_counter()
     await _semaphore.acquire()
@@ -285,21 +258,13 @@ class _GenerationTimeout(Exception):
 
 
 async def _stream_generation(gen: GenerationRequest, prompt: str):
-    """Yield engine chunks with slot, metrics, and timeout handling.
+    """Stream engine chunks with slot, metrics, and a deadline.
 
-    The non-streaming path enforces the request timeout with
-    ``asyncio.wait_for``; streaming previously had no deadline at
-    all, so a hung engine held the connection (and a concurrency
-    slot) forever. Both streaming endpoints share this helper so
-    TTFT, latency, token accounting, and the deadline cannot drift
-    apart between chat and text completions.
-
-    Token counters are fed from the accumulated text, not a chunk
-    count: a vLLM delta can carry more (or less) than one token, and
-    counting chunks would silently skew throughput. On timeout the
-    partial text still counts — those tokens were generated and
-    already sent to the client — and latency is observed so the
-    histogram shows the timeout mass instead of hiding it.
+    Both streaming endpoints share this so TTFT, token accounting and
+    the timeout can't drift apart. Token counters come from the
+    accumulated text, not a chunk count — a vLLM delta isn't
+    necessarily one token. On timeout the partial text still counts;
+    it was generated and already sent.
     """
     async with _acquire_slot():
         metrics.IN_FLIGHT.inc()
@@ -403,10 +368,8 @@ async def chat_completions(body: ChatCompletionRequest):
                     }
                     yield _sse(payload)
             except _GenerationTimeout:
-                # Headers are already sent, so the 504 the JSON path
-                # returns is impossible here — surface the timeout
-                # as an SSE error event before [DONE] instead of
-                # silently truncating the stream.
+                # Headers are already sent, so no 504 here — surface
+                # the timeout as an SSE error event before [DONE].
                 yield _sse(
                     {
                         "error": {

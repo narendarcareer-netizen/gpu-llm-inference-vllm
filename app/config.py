@@ -1,9 +1,7 @@
-"""Runtime configuration for the vLLM inference gateway.
+"""Gateway configuration, all from environment variables.
 
-All knobs come from environment variables so the same image runs on a
-laptop (CPU mock engine), a single-GPU workstation, or an EKS GPU node
-group without code changes. Defaults mirror a small production setup:
-a 7-8B instruct model served with vLLM's continuous batching.
+Same image on a laptop, a GPU workstation, or an EKS node group —
+only the env changes. Defaults assume a 7-8B instruct model.
 """
 from __future__ import annotations
 
@@ -40,11 +38,9 @@ def _get_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class Settings:
-    # --- model / engine -------------------------------------------------
+    # model / engine
     model_name: str = "meta-llama/Llama-3.1-8B-Instruct"
     served_model_name: str = "llama-3.1-8b-instruct"
-    # "auto" -> use vLLM when a CUDA GPU + vllm package are present,
-    # otherwise fall back to the deterministic CPU mock engine.
     engine: str = "auto"  # auto | vllm | mock
     gpu_memory_utilization: float = 0.90
     max_model_len: int = 8192
@@ -54,14 +50,12 @@ class Settings:
     max_num_seqs: int = 256
     enable_prefix_caching: bool = True
 
-    # --- gateway ---------------------------------------------------------
+    # gateway
     host: str = "0.0.0.0"
     port: int = 8000
     max_concurrent_requests: int = 64
     request_timeout_seconds: float = 120.0
-    # Mock engine only: simulated per-token delay so streaming/TTFT
-    # behaviour is visible without a GPU.
-    mock_token_delay_seconds: float = 0.01
+    mock_token_delay_seconds: float = 0.01  # mock only; makes streaming visible
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -76,9 +70,8 @@ class Settings:
             tensor_parallel_size=_get_int(
                 "TENSOR_PARALLEL_SIZE", cls.tensor_parallel_size
             ),
-            # Normalize case like ENGINE above: DTYPE=BFLOAT16 or
-            # QUANTIZATION=FP8 are operator spellings, not config
-            # errors, and vLLM expects the lowercase forms.
+            # Lowercase like ENGINE: BFLOAT16/FP8 are operator
+            # spellings, and vLLM wants the lowercase forms.
             dtype=os.environ.get("DTYPE", cls.dtype).lower(),
             quantization=(os.environ.get("QUANTIZATION") or "").lower() or None,
             max_num_seqs=_get_int("MAX_NUM_SEQS", cls.max_num_seqs),
@@ -101,9 +94,8 @@ class Settings:
     def validate(self) -> list[str]:
         """Return a list of configuration problems (empty == valid)."""
         problems: list[str] = []
-        # An empty model identity breaks every model check downstream
-        # (/v1/models would advertise "", _check_model would 404
-        # everything) — fail at startup with the env var named.
+        # Empty model names break every model check downstream;
+        # fail here with the env var named.
         if not self.model_name.strip():
             problems.append("MODEL_NAME must not be empty")
         if not self.served_model_name.strip():
@@ -135,8 +127,7 @@ class Settings:
             "squeezellm",
         }:
             problems.append(f"unsupported QUANTIZATION: {self.quantization!r}")
-        # A non-positive timeout would make every generation 504 (or
-        # hang forever, depending on the path) — fail at startup instead.
+        # A non-positive timeout 504s or hangs every generation.
         if self.request_timeout_seconds <= 0:
             problems.append(
                 f"REQUEST_TIMEOUT_SECONDS must be > 0, got {self.request_timeout_seconds}"
@@ -147,8 +138,7 @@ class Settings:
             problems.append(
                 f"MOCK_TOKEN_DELAY_SECONDS must be >= 0, got {self.mock_token_delay_seconds}"
             )
-        # vLLM accepts these dtypes; anything else fails deep inside
-        # engine startup with a far less clear error.
+        # Anything else fails deep inside vLLM startup, less clearly.
         if self.dtype not in {"auto", "float16", "bfloat16", "float32", "half"}:
             problems.append(f"unsupported DTYPE: {self.dtype!r}")
         return problems
