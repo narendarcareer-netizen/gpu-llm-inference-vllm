@@ -76,6 +76,31 @@ def test_retrieve_unknown_model_404s(client):
     assert r.status_code == 404
 
 
+def test_retrieve_by_full_hf_model_id_with_slash(client):
+    # MODEL_NAME is a Hugging Face id with a slash in it. A plain
+    # {model_id} path segment can't match that, so retrieve by the
+    # full id 404'd even though the model is served.
+    from app.main import settings
+
+    r = client.get(f"/v1/models/{settings.model_name}")
+    assert r.status_code == 200
+    assert r.json()["id"] == settings.served_model_name
+
+
+def test_retrieve_unknown_model_counts_as_request_error(client):
+    def errors() -> float:
+        for line in client.get("/metrics").text.splitlines():
+            if line.startswith(
+                'llm_request_errors_total{endpoint="models",kind="unknown_model"}'
+            ):
+                return float(line.rsplit(" ", 1)[1])
+        return 0.0
+
+    before = errors()
+    assert client.get("/v1/models/definitely-not-served").status_code == 404
+    assert errors() == before + 1
+
+
 def test_chat_completion(client):
     r = client.post(
         "/v1/chat/completions",
@@ -177,6 +202,41 @@ def test_text_completion_rejects_empty_prompt(client):
     assert r.status_code == 422
 
 
+def test_whitespace_only_input_is_rejected(client):
+    # min_length=1 alone lets "   " through; generating from a
+    # blank prompt burns a slot to produce noise.
+    r = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "   "}], "max_tokens": 4},
+    )
+    assert r.status_code == 422
+    r = client.post("/v1/completions", json={"prompt": "  \n\t ", "max_tokens": 4})
+    assert r.status_code == 422
+
+
+def test_stop_sequences_are_validated(client):
+    base = {"prompt": "stop validation", "max_tokens": 4}
+    # An empty stop matches at position 0 and silently truncates
+    # every completion to nothing.
+    assert client.post("/v1/completions", json={**base, "stop": [""]}).status_code == 422
+    assert client.post("/v1/completions", json={**base, "stop": ""}).status_code == 422
+    # OpenAI caps stop at 4 sequences.
+    five = ["a", "b", "c", "d", "e"]
+    assert client.post("/v1/completions", json={**base, "stop": five}).status_code == 422
+    # A newline stop is whitespace but perfectly legitimate.
+    assert client.post("/v1/completions", json={**base, "stop": ["\n"]}).status_code == 200
+    # Chat completions share the same rule.
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stop": five,
+        },
+    )
+    assert r.status_code == 422
+
+
 def test_stop_sequence_truncates(client):
     r = client.post(
         "/v1/completions",
@@ -237,6 +297,41 @@ def test_request_id_echoed_when_provided(client):
     assert r.headers["X-Request-ID"] == "test-456"
 
 
+def test_junk_request_id_is_replaced_not_echoed(client):
+    # The id lands in log lines and response headers; echoing
+    # arbitrary client text there is asking for log pollution.
+    junk = "bad id with spaces " + "x" * 200
+    r = client.get("/health", headers={"X-Request-ID": junk})
+    assert r.headers["X-Request-ID"] != junk
+    assert len(r.headers["X-Request-ID"]) == 32  # fresh uuid hex
+
+
+def test_unhandled_handler_error_is_counted_as_500(monkeypatch):
+    # A crashing engine must show up in llm_requests_total as a 500.
+    # Before the middleware recorded it, the 500 existed only in
+    # the response — the metrics showed nothing wrong.
+    from app import main
+
+    async def boom(req):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr(main.engine, "generate", boom)
+    with TestClient(main.app, raise_server_exceptions=False) as c:
+
+        def count_500() -> float:
+            for line in c.get("/metrics").text.splitlines():
+                if line.startswith(
+                    'llm_requests_total{endpoint="/v1/completions",status="500"}'
+                ):
+                    return float(line.rsplit(" ", 1)[1])
+            return 0.0
+
+        before = count_500()
+        r = c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 4})
+        assert r.status_code == 500
+        assert count_500() == before + 1
+
+
 def test_sampling_params_bounds(client):
     base = {"messages": [{"role": "user", "content": "hi"}]}
     assert client.post(
@@ -290,7 +385,7 @@ def test_request_counter_uses_route_template_not_raw_path(client):
     labels = _series_labels(client, "llm_requests_total")
     model_series = [s for s in labels if "/v1/models/" in s]
     assert model_series, "expected an llm_requests_total series for /v1/models"
-    assert all('endpoint="/v1/models/{model_id}"' in s for s in model_series), (
+    assert all('endpoint="/v1/models/{model_id:path}"' in s for s in model_series), (
         f"raw model id leaked into a series label: {model_series}"
     )
     assert not any("alpha-model" in s or "beta-model" in s for s in model_series)

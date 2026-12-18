@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app import metrics
 from app.config import Settings
@@ -59,24 +60,50 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def request_context(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
-    started = time.perf_counter()
-    response = await call_next(request)
-    latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    response.headers["X-Request-ID"] = request_id
+# A client-supplied request id ends up in every log line and back out
+# in a response header, so only echo ids that look like ids. Anything
+# else (spaces, punctuation soup, a 200-char blob) gets a fresh uuid
+# instead of polluting the logs.
+_REQUEST_ID_OK = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _record_request(request: Request, status_code: int, started: float) -> None:
     # Label by route template, not raw path — otherwise every probed
     # /v1/models/<anything> mints a new Prometheus series. Unmatched
     # paths collapse into one "unmatched" series.
     route = request.scope.get("route")
     endpoint = route.path if route is not None else "unmatched"
     metrics.REQUEST_COUNT.labels(
-        endpoint=endpoint, status=str(response.status_code)
+        endpoint=endpoint, status=str(status_code)
     ).inc()
     metrics.REQUEST_DURATION.labels(
-        endpoint=endpoint, status=str(response.status_code)
-    ).observe((time.perf_counter() - started))
+        endpoint=endpoint, status=str(status_code)
+    ).observe(time.perf_counter() - started)
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    incoming_id = request.headers.get("X-Request-ID", "")
+    request_id = incoming_id if _REQUEST_ID_OK.match(incoming_id) else uuid.uuid4().hex
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        # Record the 500 before re-raising, or unhandled handler
+        # errors are invisible in the metrics — exactly the failures
+        # the metrics exist to show.
+        _record_request(request, 500, started)
+        logger.exception(
+            "request_id=%s method=%s path=%s unhandled handler error engine=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            engine.name,
+        )
+        raise
+    latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    response.headers["X-Request-ID"] = request_id
+    _record_request(request, response.status_code, started)
     logger.info(
         "request_id=%s method=%s path=%s status=%s latency_ms=%s engine=%s",
         request_id,
@@ -89,9 +116,36 @@ async def request_context(request: Request, call_next):
     return response
 
 
+def _reject_blank(value: str) -> str:
+    # min_length=1 lets "   " through; a whitespace-only prompt is
+    # an empty request wearing a disguise, and the engine would
+    # happily burn a slot generating from nothing.
+    if not value.strip():
+        raise ValueError("must not be blank")
+    return value
+
+
+def _validate_stop(value: list[str] | str | None) -> list[str] | str | None:
+    # OpenAI caps stop at 4 sequences. An empty string matches at
+    # position 0 everywhere, which silently truncates every
+    # completion to nothing — reject it instead of guessing.
+    # Whitespace stops like "\n" are legitimate and stay allowed.
+    stops = [value] if isinstance(value, str) else (value or [])
+    if len(stops) > 4:
+        raise ValueError("at most 4 stop sequences")
+    if any(s == "" for s in stops):
+        raise ValueError("stop sequences must not be empty")
+    return value
+
+
 class ChatMessage(BaseModel):
     role: str = Field(..., pattern="^(system|user|assistant)$")
     content: str = Field(..., min_length=1, max_length=32000)
+
+    @field_validator("content")
+    @classmethod
+    def content_not_blank(cls, value: str) -> str:
+        return _reject_blank(value)
 
 
 class ChatCompletionRequest(BaseModel):
@@ -103,6 +157,11 @@ class ChatCompletionRequest(BaseModel):
     stop: list[str] | str | None = None
     stream: bool = False
 
+    @field_validator("stop")
+    @classmethod
+    def stop_is_sane(cls, value: list[str] | str | None) -> list[str] | str | None:
+        return _validate_stop(value)
+
 
 class CompletionRequest(BaseModel):
     model: str = Field(default="")
@@ -112,6 +171,16 @@ class CompletionRequest(BaseModel):
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     stop: list[str] | str | None = None
     stream: bool = False
+
+    @field_validator("prompt")
+    @classmethod
+    def prompt_not_blank(cls, value: str) -> str:
+        return _reject_blank(value)
+
+    @field_validator("stop")
+    @classmethod
+    def stop_is_sane(cls, value: list[str] | str | None) -> list[str] | str | None:
+        return _validate_stop(value)
 
 
 def _normalize_stop(stop: list[str] | str | None) -> list[str]:
@@ -225,11 +294,18 @@ def list_models():
     return {"object": "list", "data": [_model_object()]}
 
 
-@app.get("/v1/models/{model_id}")
+@app.get("/v1/models/{model_id:path}")
 def retrieve_model(model_id: str):
     """OpenAI models.retrieve(). SDKs call this before sending
-    traffic, so anything not served must 404, not return 200."""
+    traffic, so anything not served must 404, not return 200.
+
+    The :path converter matters: the underlying HF id
+    (meta-llama/Llama-3.1-8B-Instruct) contains a slash, and a plain
+    {model_id} segment never matches it — clients asking by the
+    full id got a 404 for a model that is in fact served.
+    """
     if model_id not in {settings.served_model_name, settings.model_name}:
+        metrics.REQUEST_ERRORS.labels(endpoint="models", kind="unknown_model").inc()
         raise HTTPException(
             status_code=404,
             detail=f"model {model_id!r} not served; available: {settings.served_model_name}",

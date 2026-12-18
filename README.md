@@ -140,9 +140,18 @@ curl -s -N -X POST localhost:8000/v1/chat/completions \
 
 Any OpenAI SDK works if you point its `base_url` at the gateway. Ask
 for a model that isn't served and you get a 404 naming the one that is.
+Retrieving by the full Hugging Face id works too, slash and all
+(`GET /v1/models/meta-llama/Llama-3.1-8B-Instruct`) — that needed a
+`:path` converter on the route, because a plain path segment can't
+match an id with a slash in it, and the first version 404'd it.
 Sampling parameters are bounded (`temperature` 0–2, `top_p` in (0, 1],
 `max_tokens` up to 4096) and out-of-range values come back as 422s
-rather than being silently clamped.
+rather than being silently clamped. Blank input is a 422 as well: a
+whitespace-only prompt or chat message would otherwise burn a
+generation slot producing noise from nothing. Stop sequences follow
+the OpenAI rules — at most four, none of them empty (an empty stop
+matches at position 0 and would truncate every completion to
+nothing; a `"\n"` stop is fine).
 
 One behaviour difference between the two paths, because it surprised me
 while writing it: a non-streaming request that exceeds
@@ -198,10 +207,16 @@ The ones I actually watch:
   model. A client pointed at the wrong gateway shows up here instead
   of vanishing.
 - `llm_requests_total` and `llm_http_request_duration_seconds` —
-  labelled by route template (`/v1/models/{model_id}`), not raw path.
-  Labelling by raw path would mint a new time series for every model
-  id anyone probes. Unmatched paths collapse into one `unmatched`
-  series.
+  labelled by route template (`/v1/models/{model_id:path}`), not raw
+  path. Labelling by raw path would mint a new time series for every
+  model id anyone probes. Unmatched paths collapse into one
+  `unmatched` series. Unhandled handler errors are counted here as
+  500s — the middleware records them before re-raising, because a
+  crashing engine that never shows up in the metrics is worse than
+  no metrics at all. Client-supplied `X-Request-ID` values are only
+  echoed back when they look like ids (1–128 chars of letters,
+  digits, dot, dash, underscore); anything else is replaced with a
+  fresh uuid rather than copied into every log line.
 
 ## Kubernetes
 
@@ -260,7 +275,7 @@ same command against a GPU deployment for numbers that mean something.
 
 ```bash
 pytest -q
-# 44 passed
+# 50 passed
 ```
 
 Everything runs against the mock engine. Coverage includes chat and
@@ -282,6 +297,15 @@ bugs I hit or could see coming:
   `pipefail` turned curl's SIGPIPE into flaky failures. It uses `sed`
   now, which drains the stream. That one cost me some confused
   minutes.
+- The model-retrieve route used a plain `{model_id}` segment, which
+  can't match the slash in a Hugging Face id — so the gateway 404'd
+  its own model when asked by the full name. Fixed with `:path`, and
+  the unknown-model 404s from that route now count in
+  `llm_request_errors_total` like the generation path's do.
+- A crashing engine returned a 500 that the metrics never recorded:
+  the middleware only counted responses it actually got back. It
+  records the 500 first now, then re-raises. There's a test with an
+  engine that raises on purpose.
 
 ## Where to look in the code
 
